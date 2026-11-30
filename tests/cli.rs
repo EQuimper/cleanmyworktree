@@ -743,3 +743,688 @@ fn website_playground_matches_cli() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// rm --backup
+// ---------------------------------------------------------------------------------------------
+
+/// Main repo gets two tracked files and a `localdata/` ignore; returns a hydrated worktree with
+/// staged + unstaged edits, an untracked file and ignored files of every kind.
+fn backup_fixture(sb: &Sandbox) -> std::path::PathBuf {
+    sb.commit(&sb.main, "a.txt", "a1\n", "add a");
+    sb.commit(&sb.main, "b.txt", "b1\n", "add b");
+    write(
+        &sb.main.join(".gitignore"),
+        "node_modules/\n.env\nbuild/\nios/\nlocaldata/\n",
+    );
+    git(&sb.main, &["commit", "-qam", "ignore localdata"]);
+    let wt = sb.new_wt("feat/bk", "wt", &[]);
+    write(&wt.join("a.txt"), "a2 staged\n");
+    git(&wt, &["add", "a.txt"]);
+    write(&wt.join("b.txt"), "b2 unstaged\n");
+    write(&wt.join("notes.txt"), "remember\n");
+    write(&wt.join("build/out.o"), "obj\n");
+    write(&wt.join("localdata/db.sqlite"), "rows\n");
+    wt
+}
+
+fn backup_dir(v: &serde_json::Value) -> std::path::PathBuf {
+    std::path::PathBuf::from(v["data"]["backup"]["path"].as_str().unwrap())
+}
+
+#[test]
+fn rm_backup_saves_local_work_and_skips_deps() {
+    let sb = Sandbox::new();
+    let wt = backup_fixture(&sb);
+    let head = git(&sb.main, &["rev-parse", "HEAD"]).trim().to_string();
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["removed"], true);
+    assert!(!wt.exists());
+
+    let dir = backup_dir(&v);
+    assert!(dir.starts_with(sb.cmw_home.join("backups/main")), "{dir:?}");
+    assert!(dir.file_name().unwrap().to_str().unwrap().ends_with("-wt"));
+    for f in [
+        "staged.patch",
+        "unstaged.patch",
+        "manifest.json",
+        "README.txt",
+    ] {
+        assert!(dir.join(f).is_file(), "{f}");
+    }
+    for f in ["notes.txt", ".env", "localdata/db.sqlite"] {
+        assert!(dir.join("files").join(f).is_file(), "{f}");
+    }
+    assert!(!dir.join("files/node_modules").exists());
+    assert!(!dir.join("files/build").exists());
+    assert!(!dir.join("head.bundle").exists());
+
+    let m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(m["tool"], "cmw");
+    assert_eq!(m["head"], head.as_str());
+    assert_eq!(m["branch"], "feat/bk");
+    let dropped: Vec<&str> = m["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        dropped.contains(&"node_modules") && dropped.contains(&"build"),
+        "{dropped:?}"
+    );
+    assert_eq!(v["data"]["backup"]["staged_patch"], true);
+    assert_eq!(v["data"]["backup"]["head_bundle"], false);
+    assert!(v["data"]["backups_pruned"].as_array().unwrap().is_empty());
+
+    // The patches reproduce the work on a fresh worktree at the same commit.
+    let fresh = sb.wt("fresh");
+    git(&sb.main, &["worktree", "add", "--detach", s(&fresh), &head]);
+    git(&fresh, &["apply", "--index", s(&dir.join("staged.patch"))]);
+    git(&fresh, &["apply", s(&dir.join("unstaged.patch"))]);
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("a.txt")).unwrap(),
+        "a2 staged\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("b.txt")).unwrap(),
+        "b2 unstaged\n"
+    );
+    assert!(git(&fresh, &["diff", "--cached", "--name-only"]).contains("a.txt"));
+}
+
+#[test]
+fn rm_backup_human_line() {
+    let sb = Sandbox::new();
+    let wt = backup_fixture(&sb);
+    let out = sb.run(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = stdout(&out);
+    let line = text.lines().find(|l| l.contains("backup:")).expect(&text);
+    assert!(
+        line.contains("files,") && line.contains("skipped"),
+        "{line}"
+    );
+}
+
+#[test]
+fn rm_backup_dry_run_writes_nothing() {
+    let sb = Sandbox::new();
+    let wt = backup_fixture(&sb);
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(wt.exists());
+    assert!(!sb.cmw_home.join("backups").exists());
+    let b = &v["data"]["backup"];
+    assert!(b["files"].as_u64().unwrap() >= 3, "{b}");
+    assert_eq!(b["staged_patch"], true);
+    assert!(!backup_dir(&v).exists());
+    // Without --backup the key is absent.
+    let (_, v) = sb.json(&["rm", s(&wt), "--force", "--dry-run"]);
+    assert!(v["data"].get("backup").is_none());
+}
+
+#[test]
+fn rm_backup_bundles_unpushed_detached_commits() {
+    let sb = Sandbox::new();
+    let wt = sb.wt("det");
+    git(&sb.main, &["worktree", "add", "--detach", s(&wt)]);
+    sb.commit(&wt, "lost.txt", "only here\n", "detached work");
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    let bundle = backup_dir(&v).join("head.bundle");
+    assert!(bundle.is_file());
+    assert_eq!(v["data"]["backup"]["head_bundle"], true);
+    git(&sb.main, &["bundle", "verify", s(&bundle)]);
+}
+
+#[test]
+fn rm_backup_prunes_only_old_cmw_backups() {
+    let sb = Sandbox::new();
+    let old = sb.cmw_home.join("backups/main/20200101T000000Z-old");
+    let foreign = sb.cmw_home.join("backups/main/not-cmw");
+    let bare = sb.cmw_home.join("backups/other/stuff");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write(
+        &old.join("manifest.json"),
+        &format!(r#"{{"tool":"cmw","created_unix":{}}}"#, now - 30 * 86_400),
+    );
+    write(
+        &foreign.join("manifest.json"),
+        &format!(r#"{{"tool":"other","created_unix":{}}}"#, now - 30 * 86_400),
+    );
+    write(&bare.join("data.txt"), "x");
+    let wt = sb.new_wt("feat/p", "wtp", &[]);
+    write(&wt.join("n.txt"), "n");
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["backups_pruned"][0], s(&old));
+    assert!(!old.exists() && foreign.exists() && bare.exists());
+    assert!(backup_dir(&v).exists());
+
+    // CMW_BACKUP_DAYS=0 disables pruning.
+    let old2 = sb.cmw_home.join("backups/main/20200102T000000Z-old");
+    write(
+        &old2.join("manifest.json"),
+        &format!(r#"{{"tool":"cmw","created_unix":{}}}"#, now - 30 * 86_400),
+    );
+    let wt2 = sb.new_wt("feat/q", "wtq", &[]);
+    let out = sb
+        .cmd()
+        .env("CMW_BACKUP_DAYS", "0")
+        .args(["--json", "rm", s(&wt2), "--force", "--backup"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["data"]["backups_pruned"].as_array().unwrap().is_empty(),
+        "{v}"
+    );
+    assert!(old2.exists());
+}
+
+#[test]
+fn rm_backup_dir_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let wt = backup_fixture(&sb);
+    let (_, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = backup_dir(&v);
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(dir.parent().unwrap()), 0o700);
+}
+
+#[test]
+fn rm_backup_still_refuses_unsafe_removal_without_force() {
+    let sb = Sandbox::new();
+    let wt = backup_fixture(&sb);
+    let (code, _) = sb.json(&["rm", s(&wt), "--backup"]);
+    assert_eq!(code, 3);
+    assert!(wt.exists());
+    assert!(!sb.cmw_home.join("backups").exists());
+}
+
+fn rev(dir: &std::path::Path, r: &str) -> String {
+    git(dir, &["rev-parse", r]).trim().to_string()
+}
+
+fn detached_wt(sb: &Sandbox, name: &str) -> std::path::PathBuf {
+    let wt = sb.wt(name);
+    git(&sb.main, &["worktree", "add", "--detach", s(&wt)]);
+    wt
+}
+
+#[test]
+fn rm_backup_bundle_failure_aborts_and_removes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let wt = detached_wt(&sb, "det");
+    sb.commit(&wt, "lost.txt", "only here\n", "detached work");
+    let real = String::from_utf8(
+        std::process::Command::new("which")
+            .arg("git")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let shim = sb.root.join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = bundle ] && exit 1; done\nexec {} \"$@\"\n",
+        real.trim()
+    );
+    std::fs::write(shim.join("git"), script).unwrap();
+    std::fs::set_permissions(shim.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", shim.display(), std::env::var("PATH").unwrap());
+    let out = sb
+        .cmd()
+        .env("PATH", path)
+        .args(["--json", "rm", s(&wt), "--force", "--backup"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(wt.join("lost.txt").exists());
+    let bucket = sb.cmw_home.join("backups/main");
+    assert!(
+        !bucket.exists() || std::fs::read_dir(&bucket).unwrap().next().is_none(),
+        "partial backup left behind"
+    );
+}
+
+#[test]
+fn rm_backup_bundles_head_when_only_the_deleted_branch_holds_it() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/cp", "wtcp", &[]);
+    sb.commit(&wt, "cp.txt", "cp\n", "feature");
+    let orig = rev(&wt, "HEAD");
+    sb.commit(&sb.main, "other.txt", "o\n", "diverge main");
+    git(&sb.main, &["cherry-pick", &orig]);
+    assert_ne!(rev(&sb.main, "HEAD"), orig);
+    let (code, v) = sb.json(&["rm", s(&wt), "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["branch_deleted"], true, "{v}");
+    let bundle = backup_dir(&v).join("head.bundle");
+    assert!(bundle.is_file());
+    let heads = git(&sb.main, &["bundle", "list-heads", s(&bundle)]);
+    assert!(heads.contains(&orig), "{heads}");
+    assert!(
+        git(&sb.main, &["branch", "--list", "feat/cp"])
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+fn rm_backup_keeps_assume_unchanged_and_skip_worktree_edits() {
+    let sb = Sandbox::new();
+    sb.commit(&sb.main, "a.txt", "a1\n", "add a");
+    sb.commit(&sb.main, "b.txt", "b1\n", "add b");
+    let wt = sb.new_wt("feat/fl", "wtfl", &[]);
+    git(&wt, &["update-index", "--assume-unchanged", "a.txt"]);
+    git(&wt, &["update-index", "--skip-worktree", "b.txt"]);
+    write(&wt.join("a.txt"), "a edited\n");
+    write(&wt.join("b.txt"), "b edited\n");
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    let dir = backup_dir(&v);
+    let read = |f: &str| std::fs::read_to_string(dir.join("files").join(f)).unwrap();
+    assert_eq!(read("a.txt"), "a edited\n");
+    assert_eq!(read("b.txt"), "b edited\n");
+    assert!(
+        std::fs::read_to_string(dir.join("manifest.json"))
+            .unwrap()
+            .contains("\"flagged\"")
+    );
+}
+
+#[test]
+fn rm_backup_refuses_unmerged_index_even_with_force() {
+    let sb = Sandbox::new();
+    sb.commit(&sb.main, "c.txt", "base\n", "add c");
+    let wt = sb.new_wt("feat/conf", "wtconf", &[]);
+    sb.commit(&wt, "c.txt", "theirs\n", "theirs");
+    sb.commit(&sb.main, "c.txt", "ours\n", "ours");
+    let st = std::process::Command::new("git")
+        .args(["merge", "main"])
+        .current_dir(&wt)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(!st.status.success());
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 3, "{v}");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("merge --abort")
+    );
+    assert!(wt.exists());
+    assert!(!sb.cmw_home.join("backups").exists());
+}
+
+#[test]
+fn rm_backup_refuses_staged_embedded_repo() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/emb", "wtemb", &[]);
+    let inner = wt.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q", "-b", "main"]);
+    git(&inner, &["config", "user.name", "T"]);
+    git(&inner, &["config", "user.email", "t@e.com"]);
+    git(&inner, &["commit", "-q", "--allow-empty", "-m", "i"]);
+    git(&wt, &["add", "inner"]);
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 3, "{v}");
+    assert!(v["error"]["hint"].as_str().unwrap().contains("--force"));
+    assert!(wt.exists());
+}
+
+#[test]
+fn rm_backup_refuses_destination_inside_the_worktree() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/in", "wtin", &[]);
+    let out = sb
+        .cmd()
+        .env("CMW_HOME", wt.join("sub/.cmwhome"))
+        .args(["--json", "rm", s(&wt), "--force", "--backup"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    assert!(wt.exists());
+    assert!(!wt.join("sub").exists());
+}
+
+#[test]
+fn rm_backup_prune_never_follows_symlinks() {
+    let sb = Sandbox::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ext = sb.root.join("external");
+    let victim = ext.join("20200101T000000Z-old");
+    write(
+        &victim.join("manifest.json"),
+        &format!(r#"{{"tool":"cmw","created_unix":{}}}"#, now - 30 * 86_400),
+    );
+    std::fs::create_dir_all(sb.cmw_home.join("backups")).unwrap();
+    std::os::unix::fs::symlink(&ext, sb.cmw_home.join("backups/linked")).unwrap();
+    // A backup dir that is itself a symlink, and a manifest that is a symlink.
+    let ext2 = sb.root.join("external2/old");
+    write(
+        &ext2.join("manifest.json"),
+        &format!(r#"{{"tool":"cmw","created_unix":{}}}"#, now - 30 * 86_400),
+    );
+    std::os::unix::fs::symlink(&ext2, sb.cmw_home.join("backups/main-link-target")).ok();
+    let real_manifest = sb.root.join("real-manifest.json");
+    write(
+        &real_manifest,
+        &format!(r#"{{"tool":"cmw","created_unix":{}}}"#, now - 30 * 86_400),
+    );
+    let sneaky = sb.cmw_home.join("backups/main/20200101T000000Z-sneaky");
+    std::fs::create_dir_all(&sneaky).unwrap();
+    std::os::unix::fs::symlink(&real_manifest, sneaky.join("manifest.json")).unwrap();
+    let wt = sb.new_wt("feat/sy", "wtsy", &[]);
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(victim.exists(), "followed a symlinked repo bucket");
+    assert!(ext2.exists());
+    assert!(sneaky.exists(), "pruned a backup with a symlinked manifest");
+    assert!(v["data"]["backups_pruned"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn rm_backup_readme_restores_the_exact_state() {
+    let sb = Sandbox::new();
+    sb.commit(&sb.main, "a.txt", "a1\n", "add a");
+    sb.commit(&sb.main, "b.txt", "b1\n", "add b");
+    // Hostile user config: patches and restore must not depend on it.
+    git(&sb.main, &["config", "diff.context", "0"]);
+    git(&sb.main, &["config", "apply.whitespace", "fix"]);
+    let wt = detached_wt(&sb, "rest");
+    sb.commit(&wt, "lost.txt", "unpushed\n", "unpushed commit");
+    let head = rev(&wt, "HEAD");
+    write(&wt.join("a.txt"), "a staged  \n");
+    git(&wt, &["add", "a.txt"]);
+    write(&wt.join("b.txt"), "b unstaged \t\n");
+    write(&wt.join("notes.txt"), "untracked\n");
+    write(&wt.join(".env"), "SECRET=restored\n");
+    let home = sb.root.join("cmw home with space");
+    let out = sb
+        .cmd()
+        .env("CMW_HOME", &home)
+        .args(["--json", "rm", s(&wt), "--force", "--backup"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    let dir = backup_dir(&v);
+    assert!(dir.to_str().unwrap().contains(' '));
+    let patch = std::fs::read_to_string(dir.join("staged.patch")).unwrap();
+    assert!(
+        patch.contains("@@ -1 +1 @@") && patch.contains("a1\n"),
+        "{patch}"
+    );
+    // Drop the only copy of the commit before restoring.
+    git(&sb.main, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&sb.main, &["gc", "-q", "--prune=now"]);
+    assert!(
+        !std::process::Command::new("git")
+            .args(["cat-file", "-e", &head])
+            .current_dir(&sb.main)
+            .status()
+            .unwrap()
+            .success(),
+        "commit should be gone before restore"
+    );
+
+    let fresh = sb.wt("restored");
+    let readme = std::fs::read_to_string(dir.join("README.txt")).unwrap();
+    assert!(readme.contains("not a full history"), "{readme}");
+    let script: String = readme
+        .lines()
+        .filter(|l| l.starts_with("  ") && !l.trim_start().starts_with('#'))
+        .map(|l| {
+            l.replace("<repo>", s(&sb.main))
+                .replace("<path>", s(&fresh))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = std::process::Command::new("sh")
+        .args(["-ec", &script])
+        .current_dir(&sb.root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{script}\nfailed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rd = |f: &str| std::fs::read_to_string(fresh.join(f)).unwrap();
+    assert_eq!(rev(&fresh, "HEAD"), head);
+    assert_eq!(rd("lost.txt"), "unpushed\n");
+    assert_eq!(rd("a.txt"), "a staged  \n");
+    assert_eq!(rd("b.txt"), "b unstaged \t\n");
+    assert_eq!(rd("notes.txt"), "untracked\n");
+    assert_eq!(rd(".env"), "SECRET=restored\n");
+    assert!(git(&fresh, &["diff", "--cached", "--name-only"]).contains("a.txt"));
+}
+
+#[test]
+fn rm_backup_refuses_worktree_that_points_at_another_repo() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/id", "wtid", &[]);
+    let other = sb.root.join("other");
+    init_repo(&other);
+    write(
+        &wt.join(".git"),
+        &format!("gitdir: {}\n", other.join(".git").display()),
+    );
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 3, "{v}");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("worktree repair"),
+        "{v}"
+    );
+    assert!(wt.exists());
+    assert!(!sb.cmw_home.join("backups").exists());
+}
+
+fn assert_refused_untouched(sb: &Sandbox, wt: &std::path::Path, v: &serde_json::Value, code: i32) {
+    assert_eq!(code, 3, "{v}");
+    assert!(wt.exists(), "worktree was removed: {v}");
+    assert!(
+        !sb.cmw_home.join("backups").exists()
+            || std::fs::read_dir(sb.cmw_home.join("backups/main"))
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true),
+        "a backup was left behind"
+    );
+}
+
+#[test]
+fn rm_backup_refuses_repo_dir_symlinked_into_the_worktree() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/sl", "wtsl", &[]);
+    std::fs::create_dir_all(sb.cmw_home.join("backups")).unwrap();
+    std::fs::create_dir_all(wt.join("inside")).unwrap();
+    std::os::unix::fs::symlink(wt.join("inside"), sb.cmw_home.join("backups/main")).unwrap();
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_refused_untouched(&sb, &wt, &v, code);
+    assert!(wt.join("inside").read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn rm_backup_refuses_destination_inside_derived_data_of_the_worktree() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/dd", "wtdd", &[]);
+    let dd = sb.home.join("Library/Developer/Xcode/DerivedData/App-aaa");
+    write(
+        &dd.join("info.plist"),
+        &format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>WorkspacePath</key>\n\t<string>{}</string>\n</dict>\n</plist>\n",
+            wt.join("ios/App.xcworkspace").display()
+        ),
+    );
+    let out = sb
+        .cmd()
+        .env("CMW_HOME", dd.join("cmwhome"))
+        .args(["--json", "rm", s(&wt), "--force", "--backup"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    assert!(wt.exists() && dd.join("info.plist").exists());
+    assert!(
+        std::fs::read_dir(dd.join("cmwhome/main"))
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(true)
+    );
+}
+
+#[test]
+fn rm_backup_fails_closed_on_git_listing_warnings() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/perm", "wtperm", &[]);
+    write(&wt.join("locked/secret.txt"), "precious\n");
+    let locked = wt.join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let (code, v) = if readable {
+        (0, serde_json::Value::Null)
+    } else {
+        sb.json(&["rm", s(&wt), "--force", "--backup"])
+    };
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // running as root: permissions do not apply
+    }
+    assert_eq!(code, 1, "{v}");
+    assert!(wt.exists());
+    assert!(!sb.cmw_home.join("backups").exists());
+}
+
+#[test]
+fn rm_backup_refuses_when_git_file_points_at_a_sibling_worktree() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/one", "wtone", &[]);
+    let sib = sb.new_wt("feat/two", "wttwo", &[]);
+    std::fs::copy(sib.join(".git"), wt.join(".git")).unwrap();
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_refused_untouched(&sb, &wt, &v, code);
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("worktree repair"),
+        "{v}"
+    );
+}
+
+#[test]
+fn rm_backup_accepts_relative_paths_worktree() {
+    let sb = Sandbox::new();
+    let wt = sb.wt("wtrel");
+    git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--relative-paths",
+            "-b",
+            "feat/rel",
+            s(&wt),
+        ],
+    );
+    write(&wt.join("notes.txt"), "local");
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    let dir = std::path::PathBuf::from(v["data"]["backup"]["path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("files/notes.txt")).unwrap(),
+        "local"
+    );
+}
+
+#[test]
+fn rm_backup_refuses_gitlink_present_only_in_head() {
+    let sb = Sandbox::new();
+    let sub = sb.root.join("subrepo");
+    init_repo(&sub);
+    let wt = sb.new_wt("feat/gl", "wtgl", &[]);
+    git(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            s(&sub),
+            "vendor/sub",
+        ],
+    );
+    git(&wt, &["commit", "-qm", "add submodule"]);
+    git(&wt, &["rm", "-q", "--cached", "vendor/sub"]);
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_refused_untouched(&sb, &wt, &v, code);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("submodule"),
+        "{v}"
+    );
+}
+
+#[test]
+fn rm_backup_refuses_assume_unchanged_file_missing_on_disk() {
+    let sb = Sandbox::new();
+    sb.commit(&sb.main, "a.txt", "a1\n", "add a");
+    sb.commit(&sb.main, "b.txt", "b1\n", "add b");
+    let wt = sb.new_wt("feat/au", "wtau", &[]);
+    git(&wt, &["update-index", "--assume-unchanged", "a.txt"]);
+    git(&wt, &["update-index", "--skip-worktree", "b.txt"]);
+    std::fs::remove_file(wt.join("a.txt")).unwrap();
+    std::fs::remove_file(wt.join("b.txt")).unwrap();
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_refused_untouched(&sb, &wt, &v, code);
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--no-assume-unchanged"),
+        "{v}"
+    );
+    // Skip-worktree alone (sparse checkout) is fine.
+    git(&wt, &["update-index", "--no-assume-unchanged", "a.txt"]);
+    git(&wt, &["checkout", "--", "a.txt"]);
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+}
+
+#[test]
+fn plain_rm_json_has_no_backup_keys() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/plain", "wtplain", &[]);
+    let (code, v) = sb.json(&["rm", s(&wt), "--force"]);
+    assert_eq!(code, 0, "{v}");
+    let d = v["data"].as_object().unwrap();
+    assert!(
+        !d.contains_key("backup") && !d.contains_key("backups_pruned"),
+        "{v}"
+    );
+}

@@ -35,8 +35,15 @@ This removes the worktree folder, the DerivedData that belongs to it, and the br
 | `--dry-run` | Show what would be removed. |
 | `--keep-branch` | Keep the branch even if it's merged. |
 | `--force` | Remove even with uncommitted changes or unpushed, unmerged commits. That work is destroyed. |
+| `--backup` | Save local-only work to `~/.cmw/backups` first. Deps and build outputs are skipped. |
 
 `rm` accepts a branch, slug, directory name or path, like [`cmw path`](/docs/worktrees/#find-a-worktree).
+
+`--backup` writes `~/.cmw/backups/<repo>/<UTC time>-<dir>/` (mode 0700) with `staged.patch` and `unstaged.patch` (each only when it has changes), `files/` (untracked files, ignored files cmw can't regenerate such as `.env`, local config and unknown data, and edited files marked assume-unchanged or skip-worktree), `head.bundle` when the checked-out commit is held by no branch that survives the removal (it holds only the commits no surviving branch or remote has, so it is fetched into the same repository, not a full-history bundle), `manifest.json` and a `README.txt` with the restore commands. The bundle is verified; if it can't be made, nothing is removed. Backups older than `CMW_BACKUP_DAYS` (default `7`, `0` keeps them forever) are pruned after each new one, and pruning never follows symlinks.
+
+Dropped directories (`node_modules`, `build` and the like) are skipped whole, so keep secrets out of build and dependency folders, or classify the directory in [`.cmw.toml`](/docs/config/). Big directories cmw doesn't know are kept.
+
+`--backup` refuses, even with `--force`, when it can't capture the state faithfully: unmerged index entries (resolve them or `git merge --abort`), submodules or staged nested repositories (save them yourself, then `cmw rm <name> --force`), a worktree whose git link points elsewhere (`git worktree repair <path>`), an assume-unchanged file missing on disk (`git update-index --no-assume-unchanged <path>`), and a backup directory inside what the removal deletes (the worktree, its git directory or its DerivedData). Warnings while listing files, such as an unreadable directory, abort the backup.
 
 ## Remove everything that's merged
 

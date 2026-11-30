@@ -68,6 +68,7 @@ Remove a worktree, its build caches and, if merged, its branch. [Guide](/docs/cl
 | `--dry-run` | Show what would be removed. |
 | `--keep-branch` | Keep the branch even if it's merged. |
 | `--force` | Remove even with uncommitted changes or unpushed, unmerged commits. Destroys that work. |
+| `--backup` | Save local-only work to `~/.cmw/backups` first. Deps and build outputs are skipped. |
 
 ## `cmw gc`
 

@@ -46,6 +46,26 @@ pub fn run_raw(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// Like [`run_raw`], but any stderr output (warnings such as an unreadable directory, which git
+/// prints while still exiting 0) is an error. For callers that must not act on partial listings.
+pub fn run_raw_strict(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| CmwError::error(format!("failed to run git: {e}")))?;
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() || !stderr.is_empty() {
+        return Err(CmwError::error(format!(
+            "git {} failed or warned: {stderr}",
+            args.join(" ")
+        )));
+    }
+    Ok(out.stdout)
+}
+
 /// True when the git command exits 0. Output is discarded.
 pub fn run_ok(cwd: &Path, args: &[&str]) -> bool {
     Command::new("git")

@@ -278,6 +278,7 @@ pub fn remove(tx: &Sender<Msg>, target: Target, force: bool) {
             force,
             keep_branch: false,
             dry_run: false,
+            backup: false,
         };
         // Any checkout of the repo works as cwd; the worktree itself is always one.
         let res =

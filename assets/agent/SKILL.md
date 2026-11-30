@@ -26,6 +26,7 @@ Run `cmw new <branch> --json`. Work in `data.path`. If `data.hydrate.ready` is f
 - `cmw hydrate`: (re)hydrate the current worktree. Safe to re-run.
 - `cmw env sync`: refresh .env and other copied files from the main checkout.
 - `cmw rm <name>`: remove a worktree you created (refuses unsafe removals).
+- `cmw rm <name> --backup`: first save uncommitted and local-only work to `~/.cmw/backups` (kept `CMW_BACKUP_DAYS`=7 days). Use it when retiring a worktree that has local work; add `--force` only when intended.
 - `cmw gc`: dry run of cleanup; `cmw gc --yes` applies it.
 - `cmw clean-artifacts`: dry run of build-cache cleanup; `--yes` applies it.
 

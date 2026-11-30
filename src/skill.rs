@@ -171,6 +171,7 @@ pub fn hook_claude_remove(ctx: &Ctx, cwd: &Path) -> Result<TextReport> {
         force: false,
         keep_branch: false,
         dry_run: false,
+        backup: false,
     };
     let dir = p.cwd.unwrap_or_else(|| cwd.to_path_buf());
     let _lock = crate::lock_repo(&dir)?;

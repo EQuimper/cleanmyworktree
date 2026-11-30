@@ -157,6 +157,9 @@ pub struct RmArgs {
     /// Show what would be removed.
     #[arg(long)]
     pub dry_run: bool,
+    /// Before removing, save local-only work (patches, untracked files, .env and other non-regenerable ignored files) to ~/.cmw/backups. Deps and build outputs are skipped.
+    #[arg(long)]
+    pub backup: bool,
 }
 
 #[derive(Args, Debug)]

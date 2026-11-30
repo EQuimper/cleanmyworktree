@@ -79,7 +79,7 @@ Every command takes `--json` and `--help`. The [command reference](https://cmw.e
 | `cmw ls` | Lists worktrees: branch, uncommitted changes, merged, idle days, hydrated. `--sizes`, `--all`. |
 | `cmw path <name>` / `cmw cd <name>` | Prints a worktree's path, or jumps into it. `<name>` is a branch, slug, folder or path. |
 | `cmw env sync [path]` | Copies secrets and local config from the main checkout again. Files that differ in the worktree are kept unless `--force`. |
-| `cmw rm <name>` | Removes a worktree, its caches, and its branch if merged. Refuses to lose work without `--force`. |
+| `cmw rm <name>` | Removes a worktree, its caches, and its branch if merged. Refuses to lose work without `--force`. `--backup` first saves patches, untracked files, `.env` and other non-regenerable ignored files to `~/.cmw/backups` (pruned after `CMW_BACKUP_DAYS`, default 7). |
 | `cmw gc` | Lists merged, clean worktrees. `--yes` removes them, `--stale <days>` reports old unmerged ones. |
 | `cmw clean-artifacts` | Lists build caches in worktrees idle for 7+ days. `--yes` deletes them, `--idle <days>` changes the cutoff. |
 | `cmw agents` | Shows the cmw skill and hooks for Claude Code, Codex, Grok and T3 Code. `install` and `prompt --copy` set them up. |

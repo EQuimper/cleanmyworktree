@@ -29,6 +29,8 @@ const SHIPPED_SKILL_SHA256: &[&str] = &[
     "72cc364565fb21586d06995528c47db07f6cffaf7b954e1572d8541939e4f970",
     // v0.1.4: harness-made worktrees, hydrate in place
     "7c053351a1df13707460766411812d452149022944f9a87ebaf286840c497ab5",
+    // rm --backup
+    "588de83a6212c4a6854fc7015cc0815cfe577bd17bf160758ae055ddec7816ce",
 ];
 
 fn sha256_hex(text: &str) -> String {

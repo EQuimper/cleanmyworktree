@@ -239,6 +239,9 @@ fn removed(path: &str) -> crate::gc::RmReport {
         derived_data_removed: vec![],
         watchman_unwatched: false,
         admin_cleanup: String::new(),
+        backup: None,
+        backups_pruned: None,
+        retention_days: 0,
     }
 }
 

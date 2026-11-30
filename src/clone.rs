@@ -65,7 +65,7 @@ fn clone_tree_inner(src: &Path, dst: &Path, force_copy: bool) -> Result<CloneMet
 /// Remove a file or a tree cmw created. A copied tree can contain read-only directories
 /// (mode 0555 from the source), whose children can't be unlinked until the owner gets write
 /// access back, so a failed first attempt restores it and retries.
-fn remove_any(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_any(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => fs::remove_dir_all(path).or_else(|_| {
             make_owner_writable(path);

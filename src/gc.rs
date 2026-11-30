@@ -5,6 +5,7 @@
 //!   2. never delete uncommitted work, or unpushed-and-unmerged commits, without `--force`;
 //!   3. a branch is only deleted when it is positively known to be merged;
 //!   4. `clean-artifacts` only deletes git-ignored paths.
+use crate::backup::{self, BackupReport};
 use crate::cli::{CleanArtifactsArgs, GcArgs, RmArgs};
 use crate::git::{self, Worktree};
 use crate::inventory::{self, GhCache, RepoRef, StatusOpts, WorktreeStatus};
@@ -24,6 +25,7 @@ struct Env {
     use_gh: bool,
     dd_root: PathBuf,
     trash: PathBuf,
+    backups: PathBuf,
     wt_root: PathBuf,
     scan_roots: Vec<PathBuf>,
 }
@@ -34,6 +36,7 @@ impl Env {
             use_gh: true,
             dd_root: paths::home().join("Library/Developer/Xcode/DerivedData"),
             trash: paths::cmw_home().join("trash"),
+            backups: paths::cmw_home().join("backups"),
             wt_root: paths::worktrees_root(),
             scan_roots: paths::scan_roots(),
         }
@@ -315,6 +318,22 @@ fn drop_admin_dir(ctx: &Ctx, admin: Option<PathBuf>, wt_path: &Path) -> &'static
     "deferred"
 }
 
+/// Whether `rm` deletes the worktree's branch, and why not when it keeps it.
+fn branch_decision(st: &WorktreeStatus, keep_branch: bool) -> (bool, Option<String>) {
+    match &st.branch {
+        None => (false, Some("detached HEAD: there is no branch".to_string())),
+        Some(_) if keep_branch => (false, Some("--keep-branch".to_string())),
+        Some(_) if st.merged != Some(true) => (
+            false,
+            Some(format!(
+                "not known to be merged ({}); its commits stay recoverable on the branch",
+                st.merge_reason
+            )),
+        ),
+        Some(_) => (true, None),
+    }
+}
+
 fn remove_worktree(
     ctx: &Ctx,
     repo_cwd: &Path,
@@ -324,18 +343,7 @@ fn remove_worktree(
     o: &RemoveOpts,
 ) -> Result<Removal> {
     let derived_data = dd_for_worktree(dd, &st.path);
-    let (delete_branch, kept) = match &st.branch {
-        None => (false, Some("detached HEAD: there is no branch".to_string())),
-        Some(_) if o.keep_branch => (false, Some("--keep-branch".to_string())),
-        Some(_) if st.merged != Some(true) => (
-            false,
-            Some(format!(
-                "not known to be merged ({}); its commits stay recoverable on the branch",
-                st.merge_reason
-            )),
-        ),
-        Some(_) => (true, None),
-    };
+    let (delete_branch, kept) = branch_decision(st, o.keep_branch);
     let exists = st.path.is_dir();
     if o.dry_run {
         return Ok(Removal {
@@ -419,6 +427,14 @@ pub struct RmReport {
     pub watchman_unwatched: bool,
     /// "removed" | "deferred" | "not_needed".
     pub admin_cleanup: String,
+    /// Present with `--backup`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupReport>,
+    /// Old backups deleted by retention; present with `--backup`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backups_pruned: Option<Vec<PathBuf>>,
+    #[serde(skip)]
+    pub retention_days: u64,
 }
 
 impl Report for RmReport {
@@ -446,6 +462,17 @@ impl Report for RmReport {
         }
         for d in &self.derived_data_removed {
             s.push_str(&format!("\n  derived data: {}", d.display()));
+        }
+        if let Some(b) = &self.backup {
+            s.push_str(&format!("\n  {}", b.human(self.dry_run)));
+        }
+        let pruned = self.backups_pruned.as_deref().unwrap_or_default();
+        if !pruned.is_empty() {
+            s.push_str(&format!(
+                "\n  pruned {} backups older than {} days",
+                pruned.len(),
+                self.retention_days
+            ));
         }
         s
     }
@@ -526,6 +553,34 @@ fn rm_impl(ctx: &Ctx, cwd: &Path, args: &RmArgs, env: &Env) -> Result<RmReport> 
     }
 
     let dd = scan_derived_data(&env.dd_root);
+    let mut backup_report = None;
+    if args.backup {
+        if !st.path.is_dir() {
+            ctx.warn(format!("{p} does not exist; nothing to back up"));
+        } else if st.prunable {
+            return Err(CmwError::refused(
+                format!("{p}: worktree link is broken; cmw cannot back it up"),
+                format!("cmw rm {} --force", sh_quote(&args.name)),
+            ));
+        } else {
+            backup::verify_identity(&st.path, &common)?;
+            let deleted = branch_decision(&st, args.keep_branch)
+                .0
+                .then_some(st.branch.as_deref())
+                .flatten();
+            backup_report = Some(backup::run(
+                ctx,
+                &st.path,
+                &common,
+                wt.branch.as_deref(),
+                deleted,
+                &backup::resolve_root(&env.backups),
+                &dd_for_worktree(&dd, &st.path),
+                args.dry_run,
+            )?);
+        }
+    }
+
     let r = remove_worktree(
         ctx,
         &repo,
@@ -538,6 +593,14 @@ fn rm_impl(ctx: &Ctx, cwd: &Path, args: &RmArgs, env: &Env) -> Result<RmReport> 
             keep_branch: args.keep_branch,
         },
     )?;
+    let mut backups_pruned = backup_report.as_ref().map(|_| Vec::new());
+    let mut retention_days = 0;
+    if let Some(b) = backup_report.as_ref().filter(|_| !args.dry_run)
+        && let Some(days) = backup::retention_days(ctx)
+    {
+        retention_days = days;
+        backups_pruned = Some(backup::prune(ctx, &env.backups, days, &b.path));
+    }
     Ok(RmReport {
         path: wt.path,
         branch: wt.branch,
@@ -548,6 +611,9 @@ fn rm_impl(ctx: &Ctx, cwd: &Path, args: &RmArgs, env: &Env) -> Result<RmReport> 
         derived_data_removed: r.derived_data,
         watchman_unwatched: r.watchman,
         admin_cleanup: r.admin_cleanup.to_string(),
+        backup: backup_report,
+        backups_pruned,
+        retention_days,
     })
 }
 
@@ -856,6 +922,7 @@ fn gc_picked_impl(ctx: &Ctx, picked: &[PathBuf], env: &Env) -> Vec<(PathBuf, Res
                             force: false,
                             keep_branch: false,
                             dry_run: false,
+                            backup: false,
                         };
                         rm_impl(ctx, &main.path, &args, env)
                     } else {
@@ -1279,6 +1346,7 @@ mod tests {
             use_gh: false,
             dd_root: tmp.join("dd"),
             trash: tmp.join("trash"),
+            backups: tmp.join("backups"),
             wt_root: tmp.join("cmw-wts"),
             scan_roots: vec![],
         }
@@ -1294,6 +1362,7 @@ mod tests {
             force: false,
             keep_branch: false,
             dry_run: false,
+            backup: false,
         }
     }
 

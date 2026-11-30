@@ -1,4 +1,5 @@
 mod agents;
+mod backup;
 mod cli;
 mod clipboard;
 mod clone;
