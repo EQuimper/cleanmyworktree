@@ -43,7 +43,7 @@ This removes the worktree folder, the DerivedData that belongs to it, and the br
 
 Dropped directories (`node_modules`, `build` and the like) are skipped whole, and every skipped path is listed in `dropped`, so keep secrets out of build and dependency folders, or classify the directory in [`.cmw.toml`](/docs/config/). Big directories cmw doesn't know are kept.
 
-`--backup` refuses, even with `--force`, when it can't capture the state faithfully: unmerged index entries (resolve them or `git merge --abort`), checked-out submodules, submodule repositories left in the worktree's git directory by `git submodule deinit`, staged submodule changes or staged nested repositories (save them yourself, then `cmw rm <name> --force`), a worktree whose git link points elsewhere (`git worktree repair <path>`), an assume-unchanged file missing on disk (`git update-index --no-assume-unchanged <path>`), and a backup directory inside what the removal deletes (the worktree, its git directory or its DerivedData). Warnings while listing files, such as an unreadable directory, abort the backup.
+`--backup` refuses, even with `--force`, when it can't capture the state faithfully: unmerged index entries (resolve them or `git merge --abort`), checked-out submodules, submodule repositories left in the worktree's git directory by `git submodule deinit` (also checked when the worktree folder is already gone, by `rm` and `gc`), staged submodule changes or staged nested repositories (save them yourself, then `cmw rm <name> --force`), a worktree whose git link points elsewhere (`git worktree repair <path>`), an assume-unchanged file missing on disk (`git update-index --no-assume-unchanged <path>`), and a backup directory inside what the removal deletes (the worktree, its git directory or its DerivedData). Warnings while listing files, such as an unreadable directory, abort the backup.
 
 ## Remove everything that's merged
 
@@ -76,7 +76,7 @@ cmw clean-artifacts          # dry run
 cmw clean-artifacts --yes    # delete
 ```
 
-For each worktree idle for 7 days or more, this deletes gitignored caches that rebuild on their own: `DerivedData`, `.build`, `.cxx`, `.gradle`, `.kotlin`, `build/`, `.next`, `.expo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.vite`, `coverage`, `.godot`, .NET `bin`/`obj` next to a project file, `.turbo` and `.nx/cache`. The main checkout is never touched.
+For each worktree idle for 7 days or more, this deletes gitignored caches that rebuild on their own: `DerivedData`, `.build`, `.cxx`, `.gradle`, `.kotlin`, `build/`, `.next`, `.expo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.vite`, `coverage`, `.godot`, .NET `bin`/`obj` in MSBuild's default layout next to a project file, `.turbo` and `.nx/cache`. The main checkout is never touched.
 
 | Flag | Effect |
 | --- | --- |

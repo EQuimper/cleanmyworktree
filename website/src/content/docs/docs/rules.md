@@ -69,8 +69,8 @@ These only apply when the whole folder is gitignored, as in Expo's continuous na
 | `.next/`, `.nuxt/`, `.svelte-kit/`, `.parcel-cache/`, `.vite/` | node | yes |
 | `.expo/` | expo | yes |
 | `.godot/` | godot | yes |
-| `bin/`, `obj/` next to a `*.csproj`, `*.fsproj` or `*.vbproj` | dotnet | yes |
+| `bin/`, `obj/` next to a `*.csproj`, `*.fsproj` or `*.vbproj`, in MSBuild's default layout | dotnet | yes |
 | `.*-tmp.avi`, `.mov`, `.mp4`, `.mkv`, `.webm` (hidden temporary recordings) | media | no |
 | `.DS_Store`, `*.log` | build | no |
 
-A trailing `/` means the rule only matches folders. `bin/` and `obj/` only match next to a .NET project file, so an ignored `bin/` of scripts is still backed up. In built-in rules `*` never crosses a `/`, so `.*-tmp.mp4` only matches a hidden file name, not a visible recording inside a hidden folder.
+A trailing `/` means the rule only matches folders. `bin/` and `obj/` only match next to a .NET project file and when they hold nothing but `<Configuration>/net*/` folders (and, in `obj/`, NuGet restore files). Anything else, such as a script at the top of `bin/` or a project that builds to another folder, keeps the folder in backups. The recording rule only matches a hidden file name ending in `-tmp`, never a visible recording inside a hidden folder.

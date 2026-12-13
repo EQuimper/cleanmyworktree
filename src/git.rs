@@ -350,9 +350,24 @@ pub fn gitlink_populated(worktree: &Path, rel: &[u8]) -> Result<bool> {
 /// True when the worktree's own git dir holds submodule repositories (`<git-dir>/modules`).
 /// `git submodule deinit` empties the checkout but leaves the repo, and its commits, there.
 pub fn has_submodule_repos(worktree: &Path) -> Result<bool> {
-    let modules = git_dir(worktree)?.join("modules");
-    match std::fs::read_dir(&modules) {
-        Ok(mut rd) => Ok(rd.next().is_some()),
+    modules_hold_repos(&git_dir(worktree)?)
+}
+
+/// True when `<admin>/modules` contains anything but empty folders. Works on a worktree's
+/// admin dir even when its checkout is gone. Empty namespace folders (`modules/tools/`, left
+/// after moving `tools/nested` out) hold nothing; any file, symlink or read error counts.
+pub fn modules_hold_repos(admin: &Path) -> Result<bool> {
+    fn walk(dir: &Path) -> std::io::Result<bool> {
+        for e in std::fs::read_dir(dir)? {
+            let e = e?;
+            if !e.file_type()?.is_dir() || walk(&e.path())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    match walk(&admin.join("modules")) {
+        Ok(found) => Ok(found),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }

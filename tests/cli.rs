@@ -1454,8 +1454,9 @@ fn rm_backup_drops_godot_dotnet_and_temp_recordings() {
     git(&sb.main, &["commit", "-qm", "godot project"]);
     let wt = sb.new_wt("feat/gd", "wtgd", &[]);
     write(&wt.join("game/.godot/imported/card.ctex"), "cache");
-    write(&wt.join("game/bin/Debug/Game.dll"), "dll");
+    write(&wt.join("game/bin/Debug/net8.0/Game.dll"), "dll");
     write(&wt.join("game/obj/project.assets.json"), "{}");
+    write(&wt.join("game/obj/Debug/net8.0/Game.dll"), "dll");
     // No project file next to it: an ignored bin/ of scripts is local work.
     write(&wt.join("scripts/bin/deploy.sh"), "echo hi\n");
     write(&wt.join("e2e-out/demo/.movie-tmp.avi"), "frames");
@@ -1567,4 +1568,39 @@ fn rm_backup_refuses_deinitialized_submodule_repo() {
     assert_refused_untouched(&sb, &wt, &v, code);
     let msg = v["error"]["message"].as_str().unwrap();
     assert!(msg.contains("submodule repositories"), "{msg}");
+}
+
+fn admin_dir(wt: &std::path::Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(git(wt, &["rev-parse", "--path-format=absolute", "--git-dir"]).trim())
+}
+
+#[test]
+fn missing_checkout_with_submodule_repos_is_kept() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/gone", "wtgone", &[]);
+    let admin = admin_dir(&wt);
+    write(
+        &admin.join("modules/vendor/sub/HEAD"),
+        "ref: refs/heads/main\n",
+    );
+    std::fs::remove_dir_all(&wt).unwrap();
+
+    let (code, v) = sb.json(&["gc"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["data"]["pruned"].as_array().unwrap().is_empty(), "{v}");
+    assert!(v.to_string().contains("submodule repositories"), "{v}");
+
+    let (code, v) = sb.json(&["rm", "wtgone", "--force", "--backup", "--dry-run"]);
+    assert_eq!(code, 3, "{v}");
+    assert!(admin.join("modules/vendor/sub/HEAD").exists());
+}
+
+#[test]
+fn empty_submodule_namespace_dirs_do_not_block() {
+    let sb = Sandbox::new();
+    let wt = sb.new_wt("feat/ns", "wtns", &[]);
+    std::fs::create_dir_all(admin_dir(&wt).join("modules/tools/nested")).unwrap();
+    let (code, v) = sb.json(&["rm", s(&wt), "--keep-branch", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!wt.exists());
 }

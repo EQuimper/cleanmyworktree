@@ -74,7 +74,8 @@ pub fn load(root: &Path) -> Result<Config> {
             dir: r.dir,
             reclaimable: r.reclaimable,
             native_project: false,
-            beside: Vec::new(),
+            guard: None,
+            literal_separator: false,
         })
         .collect();
     Ok(Config {

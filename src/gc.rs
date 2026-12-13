@@ -508,6 +508,31 @@ fn rm_impl(ctx: &Ctx, cwd: &Path, args: &RmArgs, env: &Env) -> Result<RmReport> 
     let st = inventory::status(ctx, &repo, &wt, &default, &opts, &mut GhCache::default());
     let force_hint = format!("cmw rm {} --force", sh_quote(&args.name));
 
+    // A missing checkout's registration may still hold submodule repositories (and their
+    // unpushed commits); removing the registration deletes them. A backup cannot capture them.
+    if !st.path.is_dir()
+        && (args.backup || !args.force)
+        && let Some(admin) = resolve_admin(&repo, &st.path)
+        && git::modules_hold_repos(&admin).unwrap_or(true)
+    {
+        let modules = admin.join("modules");
+        return Err(CmwError::refused(
+            format!(
+                "{p} is missing but its git registration keeps submodule repositories in {}",
+                modules.display()
+            ),
+            if args.backup {
+                format!(
+                    "save {} yourself, then run `cmw rm {} --force` without --backup",
+                    sh_quote(&modules.display().to_string()),
+                    sh_quote(&args.name)
+                )
+            } else {
+                force_hint
+            },
+        ));
+    }
+
     if !args.force {
         if st.prunable && st.path.is_dir() {
             return Err(CmwError::refused(
@@ -1009,6 +1034,12 @@ fn gc_repo(
             match resolve_admin(&repo_dir, &wt.path) {
                 _ if wt.locked => report.skipped.push(skip("locked".into())),
                 None => report.skipped.push(skip("cannot prove which git registration belongs to this missing worktree; left untouched".into())),
+                Some(admin) if git::modules_hold_repos(&admin).unwrap_or(true) => {
+                    report.skipped.push(skip(format!(
+                        "its git registration keeps submodule repositories in {}; save them, then remove that folder",
+                        admin.join("modules").display()
+                    )))
+                }
                 Some(admin) => {
                     let outcome = if !args.yes {
                         "would_prune"
