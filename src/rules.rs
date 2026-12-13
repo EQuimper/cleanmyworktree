@@ -261,6 +261,34 @@ fn is_restore_file(name: &str) -> bool {
             .any(|s| name.ends_with(s))
 }
 
+/// Build outputs MSBuild writes under `bin/<Config>/<tfm>/`. Anything else (a SQLite file an app
+/// created beside its executable, a CSV export) is local data and keeps `bin/` in backups.
+const DOTNET_BIN_EXTS: &[&str] = &[
+    "dll", "pdb", "exe", "json", "xml", "so", "dylib", "a", "config",
+];
+
+/// Every file under `dir`, at any depth, is a build output: a known extension, or an apphost
+/// (`Game`, `Game.exe`) next to its `Game.dll`, including those copied from referenced projects.
+fn only_build_outputs(dir: &Path) -> bool {
+    entries(dir).is_some_and(|items| {
+        items.iter().all(|e| {
+            let Ok(t) = e.file_type() else {
+                return false;
+            };
+            if t.is_dir() {
+                return only_build_outputs(&e.path());
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            let apphost = name.strip_suffix(".exe").unwrap_or(&name);
+            t.is_file()
+                && (Path::new(&name)
+                    .extension()
+                    .is_some_and(|x| DOTNET_BIN_EXTS.iter().any(|k| x == *k))
+                    || dir.join(format!("{apphost}.dll")).is_file())
+        })
+    })
+}
+
 /// Whether `dir` is provably what a guarded rule claims. Anything unexpected, unreadable or
 /// symlinked fails the proof, so the folder is kept rather than dropped.
 fn guard_holds(g: Guard, dir: &Path) -> bool {
@@ -272,11 +300,14 @@ fn guard_holds(g: Guard, dir: &Path) -> bool {
                     .is_some_and(|x| x == "csproj" || x == "fsproj" || x == "vbproj")
         })
     });
-    let Some(items) = entries(dir).filter(|_| beside_project) else {
+    if !beside_project {
+        return false;
+    }
+    let Some(items) = entries(dir) else {
         return false;
     };
     items.iter().all(|e| match g {
-        Guard::DotnetBin => is_config_dir(e),
+        Guard::DotnetBin => is_config_dir(e) && only_build_outputs(&e.path()),
         Guard::DotnetObj => {
             is_config_dir(e)
                 || (e.file_type().is_ok_and(|t| t.is_file())
@@ -451,6 +482,20 @@ mod tests {
         };
         mk("game/Game.csproj");
         mk("game/bin/Debug/net8.0/Game.dll");
+        mk("game/bin/Debug/net8.0/Game");
+        mk("game/bin/Debug/net8.0/Game.deps.json");
+        mk("game/bin/Debug/net8.0/fr/Game.resources.dll");
+        // Apphost copied from a referenced project, next to its dll.
+        mk("game/bin/Debug/net8.0/Sim.dll");
+        mk("game/bin/Debug/net8.0/Sim");
+        // Valid layout, but the app wrote a database beside its executable.
+        mk("app/App.csproj");
+        mk("app/bin/Debug/net8.0/App.dll");
+        mk("app/bin/Debug/net8.0/local.db");
+        // An extensionless file with no matching dll is not an apphost.
+        mk("cli/Cli.csproj");
+        mk("cli/bin/Debug/net8.0/Cli.dll");
+        mk("cli/bin/Debug/net8.0/notes");
         mk("game/obj/project.assets.json");
         mk("game/obj/Game.csproj.nuget.g.props");
         mk("game/obj/Debug/net8.0/Game.dll");
@@ -469,6 +514,8 @@ mod tests {
         assert_eq!(at("game/obj/"), Some("dotnet"));
         assert_eq!(at("scripts/bin/"), None);
         assert_eq!(at("tool/bin/"), None);
+        assert_eq!(at("app/bin/"), None);
+        assert_eq!(at("cli/bin/"), None);
         assert_eq!(at("tool/obj/"), None);
         assert_eq!(at("sln/bin/"), None);
         // Without a checkout to look in, the rule never matches.
