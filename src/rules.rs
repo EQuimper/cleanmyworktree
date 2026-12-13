@@ -8,8 +8,9 @@
 //!
 //! Rules are data. `.cmw.toml` rules are checked before these built-ins; first match wins.
 
-use globset::{Glob, GlobMatcher};
+use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +35,10 @@ pub struct Rule {
     /// Expo/React Native generated native project (CNG): clone, prune nested skip entries, and
     /// stamp app config hashes so hydrate can warn `stale_native` when they diverge.
     pub native_project: bool,
+    /// File-name globs, one of which must name a file next to the entry (e.g. `*.csproj` for
+    /// `bin/`). Only `classify_at` can check this; `classify` never matches such a rule.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub beside: Vec<String>,
 }
 
 impl Rule {
@@ -45,6 +50,7 @@ impl Rule {
             dir,
             reclaimable: false,
             native_project: false,
+            beside: Vec::new(),
         }
     }
     fn reclaimable(mut self) -> Self {
@@ -55,7 +61,14 @@ impl Rule {
         self.native_project = true;
         self
     }
+    fn beside(mut self, names: &[&str]) -> Self {
+        self.beside = names.iter().map(|n| n.to_string()).collect();
+        self
+    }
 }
+
+/// Project files that mark a directory as a .NET project; its `bin/` and `obj/` are build output.
+const DOTNET_PROJECT: &[&str] = &["*.csproj", "*.fsproj", "*.vbproj", "*.sln", "*.slnx"];
 
 /// Built-in rules for Node, iOS, Android, Expo/React Native, PHP, Python, Rust, Ruby, Flutter.
 pub fn builtin() -> Vec<Rule> {
@@ -132,6 +145,18 @@ pub fn builtin() -> Vec<Rule> {
         Rule::new("**/.parcel-cache", Skip, "node", D).reclaimable(),
         Rule::new("**/.vite", Skip, "node", D).reclaimable(),
         Rule::new("**/coverage", Skip, "build", D).reclaimable(),
+        // Godot editor cache: re-imported from the project's sources on next open.
+        Rule::new("**/.godot", Skip, "godot", D).reclaimable(),
+        // .NET build output, only next to a project file: a bare ignored `bin/` may hold scripts.
+        Rule::new("**/bin", Skip, "dotnet", D)
+            .reclaimable()
+            .beside(DOTNET_PROJECT),
+        Rule::new("**/obj", Skip, "dotnet", D)
+            .reclaimable()
+            .beside(DOTNET_PROJECT),
+        // Hidden intermediate recordings (e.g. Godot `--write-movie` output before ffmpeg encodes
+        // it). Finished videos are not hidden `-tmp` files and stay in backups.
+        Rule::new("**/.*-tmp.{avi,mov,mp4,mkv,webm}", Skip, "media", F).reclaimable(),
         Rule::new("**/dist", Skip, "build", D),
         Rule::new("**/.DS_Store", Skip, "build", F),
         Rule::new("**/*.log", Skip, "build", F),
@@ -140,7 +165,7 @@ pub fn builtin() -> Vec<Rule> {
 
 /// Compiled rule list. Build once per command with `RuleSet::new(user_rules)`.
 pub struct RuleSet {
-    rules: Vec<(Rule, GlobMatcher)>,
+    rules: Vec<(Rule, GlobMatcher, Option<GlobSet>)>,
 }
 
 impl RuleSet {
@@ -151,7 +176,19 @@ impl RuleSet {
             let m = Glob::new(&r.pattern)
                 .map_err(|e| format!("invalid rule pattern '{}': {e}", r.pattern))?
                 .compile_matcher();
-            rules.push((r, m));
+            let beside = if r.beside.is_empty() {
+                None
+            } else {
+                let mut b = GlobSetBuilder::new();
+                for n in &r.beside {
+                    b.add(Glob::new(n).map_err(|e| format!("invalid beside glob '{n}': {e}"))?);
+                }
+                Some(
+                    b.build()
+                        .map_err(|e| format!("invalid beside globs: {e}"))?,
+                )
+            };
+            rules.push((r, m, beside));
         }
         Ok(Self { rules })
     }
@@ -162,15 +199,44 @@ impl RuleSet {
     }
 
     /// First matching rule for a repo-relative path. A trailing `/` (git's collapsed
-    /// directory marker) means the entry is a directory.
+    /// directory marker) means the entry is a directory. Rules that need a sibling file
+    /// (`beside`) never match here; use `classify_at` where the checkout is known.
     pub fn classify(&self, rel: &str, is_dir: bool) -> Option<&Rule> {
+        self.find(None, rel, is_dir)
+    }
+
+    /// `classify`, also matching `beside` rules by looking next to `root/rel` on disk.
+    pub fn classify_at(&self, root: &Path, rel: &str, is_dir: bool) -> Option<&Rule> {
+        self.find(Some(root), rel, is_dir)
+    }
+
+    fn find(&self, root: Option<&Path>, rel: &str, is_dir: bool) -> Option<&Rule> {
         let path = rel.trim_end_matches('/');
         let is_dir = is_dir || rel.ends_with('/');
         self.rules
             .iter()
-            .find(|(r, m)| r.dir.is_none_or(|d| d == is_dir) && m.is_match(path))
-            .map(|(r, _)| r)
+            .find(|(r, m, beside)| {
+                r.dir.is_none_or(|d| d == is_dir)
+                    && m.is_match(path)
+                    && beside
+                        .as_ref()
+                        .is_none_or(|set| root.is_some_and(|root| has_sibling(root, path, set)))
+            })
+            .map(|(r, _, _)| r)
     }
+}
+
+/// True when the directory holding `root/rel` contains a file whose name matches `set`.
+/// Unreadable directories count as no match, so the entry is kept rather than dropped.
+fn has_sibling(root: &Path, rel: &str, set: &GlobSet) -> bool {
+    let Some(parent) = root.join(rel).parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    rd.flatten()
+        .any(|e| e.file_type().is_ok_and(|t| t.is_file()) && set.is_match(e.file_name()))
 }
 
 /// How to install or refresh dependencies for one lockfile.
@@ -317,6 +383,31 @@ mod tests {
     }
 
     #[test]
+    fn godot_cache_and_temp_recordings_are_skipped() {
+        let rs = RuleSet::builtin_only();
+        assert_eq!(s(&rs, "game/Sealed/.godot/"), Some(Strategy::Skip));
+        assert_eq!(s(&rs, "e2e-out/demo/.movie-tmp.avi"), Some(Strategy::Skip));
+        assert_eq!(s(&rs, "e2e-out/demo/showcase.mp4"), None);
+        assert_eq!(s(&rs, "e2e-out/demo/01-shot.png"), None);
+    }
+
+    #[test]
+    fn dotnet_output_needs_a_project_file_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("game/bin")).unwrap();
+        std::fs::create_dir_all(root.join("scripts/bin")).unwrap();
+        std::fs::write(root.join("game/Game.csproj"), "<Project />").unwrap();
+        let rs = RuleSet::builtin_only();
+        let at = |p: &str| rs.classify_at(root, p, true).map(|r| r.ecosystem.as_str());
+        assert_eq!(at("game/bin/"), Some("dotnet"));
+        assert_eq!(at("game/obj/"), Some("dotnet"));
+        assert_eq!(at("scripts/bin/"), None);
+        // Without a checkout to look in, the rule never matches.
+        assert_eq!(s(&rs, "game/bin/"), None);
+    }
+
+    #[test]
     fn dir_only_rules_ignore_files() {
         let rs = RuleSet::builtin_only();
         // A file literally named `build` is not the build/ output dir.
@@ -332,6 +423,7 @@ mod tests {
             dir: None,
             reclaimable: false,
             native_project: false,
+            beside: Vec::new(),
         }];
         let rs = RuleSet::new(user).unwrap();
         assert_eq!(s(&rs, "node_modules/"), Some(Strategy::Skip));

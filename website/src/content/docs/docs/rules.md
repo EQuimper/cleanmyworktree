@@ -68,6 +68,9 @@ These only apply when the whole folder is gitignored, as in Expo's continuous na
 | `dist/` | build | no |
 | `.next/`, `.nuxt/`, `.svelte-kit/`, `.parcel-cache/`, `.vite/` | node | yes |
 | `.expo/` | expo | yes |
+| `.godot/` | godot | yes |
+| `bin/`, `obj/` next to a `*.csproj`, `*.fsproj`, `*.vbproj`, `*.sln` or `*.slnx` | dotnet | yes |
+| `.*-tmp.avi`, `.mov`, `.mp4`, `.mkv`, `.webm` (hidden temporary recordings) | media | yes |
 | `.DS_Store`, `*.log` | build | no |
 
-A trailing `/` means the rule only matches folders.
+A trailing `/` means the rule only matches folders. `bin/` and `obj/` only match next to a .NET project file, so an ignored `bin/` of scripts is still backed up.

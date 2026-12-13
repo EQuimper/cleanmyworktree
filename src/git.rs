@@ -308,10 +308,60 @@ pub fn dirty_count(worktree: &Path) -> Result<usize> {
     Ok(count)
 }
 
-/// True when the worktree has any initialized submodule (recursively). Their unpushed commits are not checked.
+/// Submodule (gitlink) entries as `(path, commit)`: from the index, or from HEAD when `head`.
+/// Read straight from git's data, so a gitlink with no `.gitmodules` entry is still seen.
+pub fn gitlinks(worktree: &Path, head: bool) -> Result<Vec<(String, String)>> {
+    let raw = if head {
+        run_raw(worktree, &["ls-tree", "-r", "-z", "HEAD"])?
+    } else {
+        run_raw(worktree, &["ls-files", "-s", "-z"])?
+    };
+    let mut out = Vec::new();
+    for rec in raw.split(|b| *b == 0) {
+        // index: "160000 <sha> <stage>\t<path>"; tree: "160000 commit <sha>\t<path>"
+        let Some(rest) = rec.strip_prefix(b"160000 ") else {
+            continue;
+        };
+        let Some(tab) = rest.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&rest[..tab]);
+        let sha = if head {
+            meta.split(' ').nth(1)
+        } else {
+            meta.split(' ').next()
+        };
+        out.push((
+            String::from_utf8_lossy(&rest[tab + 1..]).into_owned(),
+            sha.unwrap_or_default().to_string(),
+        ));
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// True when a gitlink path holds anything on disk. An uninitialized gitlink is an empty or
+/// missing directory with no local work, even when `.gitmodules` has no entry for it.
+pub fn gitlink_populated(worktree: &Path, rel: &str) -> Result<bool> {
+    let p = worktree.join(rel);
+    match std::fs::symlink_metadata(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(m) if !m.is_dir() => Ok(true),
+        Ok(_) => Ok(std::fs::read_dir(&p)?.next().is_some()),
+    }
+}
+
+/// True when the worktree has a checked-out submodule (or anything inside a gitlink path).
+/// Their unpushed commits are not checked. Does not use `git submodule status`, which fails
+/// outright on a gitlink missing from `.gitmodules`.
 pub fn has_initialized_submodules(worktree: &Path) -> Result<bool> {
-    let out = run(worktree, &["submodule", "status", "--recursive"])?;
-    Ok(out.lines().any(|l| !l.is_empty() && !l.starts_with('-')))
+    for (rel, _) in gitlinks(worktree, false)? {
+        if gitlink_populated(worktree, &rel)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Filesystem-safe name for a branch: `feat/Login UI` -> `feat-login-ui`.

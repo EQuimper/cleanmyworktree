@@ -1428,3 +1428,115 @@ fn plain_rm_json_has_no_backup_keys() {
         "{v}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// rm --backup: Godot / .NET caches, temporary recordings, orphan gitlinks
+// ---------------------------------------------------------------------------------------------
+
+fn dropped_paths(v: &serde_json::Value) -> Vec<String> {
+    v["data"]["backup"]["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn rm_backup_drops_godot_dotnet_and_temp_recordings() {
+    let sb = Sandbox::new();
+    write(
+        &sb.main.join(".gitignore"),
+        ".godot/\nbin/\nobj/\ne2e-out/\n",
+    );
+    write(&sb.main.join("game/Game.csproj"), "<Project />\n");
+    git(&sb.main, &["add", "."]);
+    git(&sb.main, &["commit", "-qm", "godot project"]);
+    let wt = sb.new_wt("feat/gd", "wtgd", &[]);
+    write(&wt.join("game/.godot/imported/card.ctex"), "cache");
+    write(&wt.join("game/bin/Debug/Game.dll"), "dll");
+    write(&wt.join("game/obj/project.assets.json"), "{}");
+    // No project file next to it: an ignored bin/ of scripts is local work.
+    write(&wt.join("scripts/bin/deploy.sh"), "echo hi\n");
+    write(&wt.join("e2e-out/demo/.movie-tmp.avi"), "frames");
+    write(&wt.join("e2e-out/demo/01-shot.png"), "png");
+    write(&wt.join("e2e-out/demo/showcase.mp4"), "final");
+
+    let (code, v) = sb.json(&["rm", s(&wt), "--backup", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    let dropped = dropped_paths(&v);
+    for p in [
+        "game/.godot",
+        "game/bin",
+        "game/obj",
+        "e2e-out/demo/.movie-tmp.avi",
+    ] {
+        assert!(dropped.iter().any(|d| d == p), "{p} not in {dropped:?}");
+    }
+    assert!(
+        !dropped.iter().any(|d| d.starts_with("scripts")),
+        "{dropped:?}"
+    );
+
+    let (code, v) = sb.json(&["rm", s(&wt), "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!wt.exists());
+    let files = backup_dir(&v).join("files");
+    for f in [
+        "scripts/bin/deploy.sh",
+        "e2e-out/demo/01-shot.png",
+        "e2e-out/demo/showcase.mp4",
+    ] {
+        assert!(files.join(f).is_file(), "{f} missing from backup");
+    }
+    for f in [
+        "game/.godot",
+        "game/bin",
+        "game/obj",
+        "e2e-out/demo/.movie-tmp.avi",
+    ] {
+        assert!(!files.join(f).exists(), "{f} was backed up");
+    }
+}
+
+/// A gitlink committed without a `.gitmodules` entry, as `git add` of a nested repo leaves it.
+fn commit_orphan_gitlink(sb: &Sandbox) {
+    let sub = sb.root.join("subrepo");
+    init_repo(&sub);
+    let sha = git(&sub, &["rev-parse", "HEAD"]).trim().to_string();
+    git(
+        &sb.main,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},sites/growth"),
+        ],
+    );
+    git(&sb.main, &["commit", "-qm", "orphan gitlink"]);
+}
+
+#[test]
+fn rm_backup_allows_uninitialized_gitlink_without_gitmodules() {
+    let sb = Sandbox::new();
+    commit_orphan_gitlink(&sb);
+    let wt = sb.new_wt("feat/og", "wtog", &[]);
+    assert!(git(&wt, &["ls-files", "-s"]).contains("160000"));
+    let (code, v) = sb.json(&["ls"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = sb.json(&["rm", s(&wt), "--keep-branch", "--backup"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(!wt.exists());
+}
+
+#[test]
+fn rm_backup_refuses_populated_gitlink_without_gitmodules() {
+    let sb = Sandbox::new();
+    commit_orphan_gitlink(&sb);
+    let wt = sb.new_wt("feat/op", "wtop", &[]);
+    write(&wt.join("sites/growth/index.html"), "local");
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_refused_untouched(&sb, &wt, &v, code);
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("sites/growth"), "{msg}");
+}

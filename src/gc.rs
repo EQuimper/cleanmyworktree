@@ -1196,7 +1196,10 @@ fn nested_reclaimable(wt: &Path, top: &str, rules: &rules::RuleSet, out: &mut Ve
             }
             let name = e.file_name().to_string_lossy().to_string();
             let child = format!("{rel}/{name}");
-            if rules.classify(&child, true).is_some_and(|r| r.reclaimable) {
+            if rules
+                .classify_at(wt, &child, true)
+                .is_some_and(|r| r.reclaimable)
+            {
                 out.push(format!("{child}/"));
             } else if depth < 4 && name != "node_modules" && name != "Pods" {
                 stack.push((child, depth + 1));
@@ -1210,7 +1213,7 @@ fn artifact_paths(wt: &Path, rules: &rules::RuleSet) -> Result<Vec<PathBuf>> {
     let mut rels: Vec<String> = Vec::new();
     for entry in git::ignored_entries(wt)? {
         let is_dir = entry.ends_with('/');
-        match rules.classify(&entry, is_dir) {
+        match rules.classify_at(wt, &entry, is_dir) {
             Some(r) if r.reclaimable => rels.push(entry),
             Some(r) if r.native_project && is_dir => {
                 nested_reclaimable(wt, &entry, rules, &mut rels)

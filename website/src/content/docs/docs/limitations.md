@@ -29,7 +29,7 @@ If a `[hydrate] post` command replaces `node_modules`, `Pods`, `vendor` or `.ven
 
 ## Submodules
 
-`rm` and `gc` refuse worktrees with initialized submodules unless you pass `--force`, because cmw can't yet check for unpushed commits inside submodules.
+`rm` and `gc` refuse worktrees with initialized submodules unless you pass `--force`, because cmw can't yet check for unpushed commits inside submodules. A submodule that was never initialized (an empty folder, even one missing from `.gitmodules`) holds no local work and doesn't block removal.
 
 ## Report a problem
 

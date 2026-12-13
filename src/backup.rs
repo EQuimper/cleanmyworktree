@@ -87,8 +87,8 @@ enum Verdict<'a> {
     Drop(&'a Rule),
 }
 
-fn verdict<'a>(rules: &'a RuleSet, rel: &str, is_dir: bool) -> Verdict<'a> {
-    match rules.classify(rel, is_dir) {
+fn verdict<'a>(rules: &'a RuleSet, root: &Path, rel: &str, is_dir: bool) -> Verdict<'a> {
+    match rules.classify_at(root, rel, is_dir) {
         None => Verdict::Keep,
         Some(r) if r.native_project && is_dir => Verdict::Native,
         Some(r) => match r.strategy {
@@ -138,7 +138,7 @@ fn scan(
             .map_err(|e| io(&child_path.display().to_string(), e))?;
         let child = format!("{rel}/{}", e.file_name().to_string_lossy());
         if ft.is_dir() {
-            match verdict(rules, &child, true) {
+            match verdict(rules, root, &child, true) {
                 Verdict::Drop(r) => {
                     drops.push(dropped(&child, r));
                     clean = false;
@@ -169,14 +169,16 @@ fn scan(
             }
         } else if only_copy {
             if rules
-                .classify(&child, false)
+                .classify_at(root, &child, false)
                 .is_some_and(|r| r.strategy == Strategy::Copy)
             {
                 kept.push(child);
             } else {
                 clean = false;
             }
-        } else if matches!(verdict(rules, &child, false), Verdict::Drop(_)) {
+        } else if let Verdict::Drop(r) = verdict(rules, root, &child, false) {
+            // Report it: a file left out of the backup must show up in `dropped`.
+            drops.push(dropped(&child, r));
             clean = false;
         } else {
             kept.push(child);
@@ -249,7 +251,7 @@ fn plan(wt: &Path, delete_branch: Option<&str>) -> Result<Plan> {
         if rel.split('/').any(|c| c == "..") {
             continue;
         }
-        match verdict(&rules, rel, is_dir) {
+        match verdict(&rules, wt, rel, is_dir) {
             Verdict::Drop(r) => drops.push(dropped(rel, r)),
             Verdict::Keep if !is_dir => items.push(item(wt, rel, "ignored")),
             v => {
@@ -354,17 +356,27 @@ fn preflight(wt: &Path) -> Result<()> {
             "resolve the conflicts, or run `git merge --abort`",
         ));
     }
-    let staged = git::run_raw(wt, &["ls-files", "-s", "-z"])?;
-    let in_index = staged.split(|b| *b == 0).any(|r| r.starts_with(b"160000 "));
+    let hint = "save the nested repo yourself, then run `cmw rm <name> --force` without --backup";
+    let index = git::gitlinks(wt, false)?;
     // A staged `git rm --cached <submodule>` leaves the gitlink only in HEAD.
-    let in_head = git::run_raw(wt, &["ls-tree", "-r", "-z", "HEAD"])?
-        .split(|b| *b == 0)
-        .any(|r| r.starts_with(b"160000 "));
-    if in_index || in_head || git::has_initialized_submodules(wt)? {
+    let head = git::gitlinks(wt, true)?;
+    if index != head {
         return Err(CmwError::refused(
-            format!("{p} has a submodule or nested repository; a backup cannot capture it"),
-            "save the nested repo yourself, then run `cmw rm <name> --force` without --backup",
+            format!("{p} has a staged submodule change; a backup cannot capture it"),
+            hint,
         ));
+    }
+    // An uninitialized gitlink (empty or missing directory) holds no local work: the commit it
+    // points to is recorded in HEAD, which the backup already covers.
+    for (rel, _) in &index {
+        if git::gitlink_populated(wt, rel)? {
+            return Err(CmwError::refused(
+                format!(
+                    "{p} has a submodule or nested repository at {rel}; a backup cannot capture it"
+                ),
+                hint,
+            ));
+        }
     }
     Ok(())
 }
@@ -880,7 +892,7 @@ mod tests {
     #[test]
     fn classifies_keep_and_drop() {
         let rules = RuleSet::builtin_only();
-        let is = |rel: &str, dir: bool| match verdict(&rules, rel, dir) {
+        let is = |rel: &str, dir: bool| match verdict(&rules, Path::new("."), rel, dir) {
             Verdict::Keep => "keep",
             Verdict::Native => "native",
             Verdict::Drop(_) => "drop",

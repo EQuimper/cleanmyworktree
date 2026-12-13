@@ -205,7 +205,7 @@ Linux clones each file individually, which keeps pace with `cp --reflink`: a 1.6
 - **First hydrate of an existing worktree runs one install.** cmw only skips an install when it can prove which lockfile built the dependencies. For a worktree made by another tool, the first hydrate runs the package manager once, typically 1–2 s for npm on an up-to-date tree. `pod install` is reported as `needs_setup` under `--no-slow`.
 - **Post hooks that edit inside dependency folders aren't detected.** If a `[hydrate] post` command replaces `node_modules` (or `Pods`, `vendor`, `.venv`), cmw notices and reports `needs_setup`. Patching individual files inside those folders goes unnoticed. If your hooks patch dependencies, re-run the package manager after them.
 - **Merge detection is conservative.** `git branch --merged` misses squash merges, so cmw falls back to patch-id comparison and the `gh` CLI. A branch counts as merged only when one of those checks proves it. A branch with no commits of its own is never treated as merged, and anything unproven is kept.
-- **`rm` and `gc` refuse worktrees with initialized submodules** unless you pass `--force`, because cmw can't yet check for unpushed commits inside submodules.
+- **`rm` and `gc` refuse worktrees with initialized submodules** unless you pass `--force`, because cmw can't yet check for unpushed commits inside submodules. A never-initialized submodule (an empty folder, even one missing from `.gitmodules`) doesn't count.
 
 ## Documentation
 
