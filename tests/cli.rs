@@ -1540,3 +1540,31 @@ fn rm_backup_refuses_populated_gitlink_without_gitmodules() {
     let msg = v["error"]["message"].as_str().unwrap();
     assert!(msg.contains("sites/growth"), "{msg}");
 }
+
+#[test]
+fn rm_backup_refuses_deinitialized_submodule_repo() {
+    let sb = Sandbox::new();
+    let sub = sb.root.join("subrepo");
+    init_repo(&sub);
+    let wt = sb.new_wt("feat/di", "wtdi", &[]);
+    git(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            s(&sub),
+            "vendor/sub",
+        ],
+    );
+    git(&wt, &["commit", "-qm", "add submodule"]);
+    // Deinit empties the checkout but keeps the repo (and its commits) in the git dir.
+    git(&wt, &["submodule", "deinit", "-q", "-f", "vendor/sub"]);
+    assert_eq!(std::fs::read_dir(wt.join("vendor/sub")).unwrap().count(), 0);
+    let (code, v) = sb.json(&["rm", s(&wt), "--force", "--backup"]);
+    assert_refused_untouched(&sb, &wt, &v, code);
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("submodule repositories"), "{msg}");
+}

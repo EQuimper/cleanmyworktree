@@ -308,9 +308,10 @@ pub fn dirty_count(worktree: &Path) -> Result<usize> {
     Ok(count)
 }
 
-/// Submodule (gitlink) entries as `(path, commit)`: from the index, or from HEAD when `head`.
-/// Read straight from git's data, so a gitlink with no `.gitmodules` entry is still seen.
-pub fn gitlinks(worktree: &Path, head: bool) -> Result<Vec<(String, String)>> {
+/// Submodule (gitlink) entries as raw `(path, commit)` bytes: from the index, or from HEAD
+/// when `head`. Read straight from git's data, so a gitlink with no `.gitmodules` entry is
+/// still seen. Paths stay raw so non-UTF-8 names never collapse into one another.
+pub fn gitlinks(worktree: &Path, head: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let raw = if head {
         run_raw(worktree, &["ls-tree", "-r", "-z", "HEAD"])?
     } else {
@@ -325,16 +326,9 @@ pub fn gitlinks(worktree: &Path, head: bool) -> Result<Vec<(String, String)>> {
         let Some(tab) = rest.iter().position(|b| *b == b'\t') else {
             continue;
         };
-        let meta = String::from_utf8_lossy(&rest[..tab]);
-        let sha = if head {
-            meta.split(' ').nth(1)
-        } else {
-            meta.split(' ').next()
-        };
-        out.push((
-            String::from_utf8_lossy(&rest[tab + 1..]).into_owned(),
-            sha.unwrap_or_default().to_string(),
-        ));
+        let mut meta = rest[..tab].split(|b| *b == b' ');
+        let sha = if head { meta.nth(1) } else { meta.next() };
+        out.push((rest[tab + 1..].to_vec(), sha.unwrap_or_default().to_vec()));
     }
     out.sort();
     Ok(out)
@@ -342,8 +336,9 @@ pub fn gitlinks(worktree: &Path, head: bool) -> Result<Vec<(String, String)>> {
 
 /// True when a gitlink path holds anything on disk. An uninitialized gitlink is an empty or
 /// missing directory with no local work, even when `.gitmodules` has no entry for it.
-pub fn gitlink_populated(worktree: &Path, rel: &str) -> Result<bool> {
-    let p = worktree.join(rel);
+pub fn gitlink_populated(worktree: &Path, rel: &[u8]) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = worktree.join(std::ffi::OsStr::from_bytes(rel));
     match std::fs::symlink_metadata(&p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
@@ -352,16 +347,27 @@ pub fn gitlink_populated(worktree: &Path, rel: &str) -> Result<bool> {
     }
 }
 
-/// True when the worktree has a checked-out submodule (or anything inside a gitlink path).
-/// Their unpushed commits are not checked. Does not use `git submodule status`, which fails
-/// outright on a gitlink missing from `.gitmodules`.
+/// True when the worktree's own git dir holds submodule repositories (`<git-dir>/modules`).
+/// `git submodule deinit` empties the checkout but leaves the repo, and its commits, there.
+pub fn has_submodule_repos(worktree: &Path) -> Result<bool> {
+    let modules = git_dir(worktree)?.join("modules");
+    match std::fs::read_dir(&modules) {
+        Ok(mut rd) => Ok(rd.next().is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// True when the worktree has a checked-out submodule, anything inside a gitlink path, or a
+/// submodule repository kept in its git dir. Their unpushed commits are not checked. Does not
+/// use `git submodule status`, which fails outright on a gitlink missing from `.gitmodules`.
 pub fn has_initialized_submodules(worktree: &Path) -> Result<bool> {
     for (rel, _) in gitlinks(worktree, false)? {
         if gitlink_populated(worktree, &rel)? {
             return Ok(true);
         }
     }
-    Ok(false)
+    has_submodule_repos(worktree)
 }
 
 /// Filesystem-safe name for a branch: `feat/Login UI` -> `feat-login-ui`.
@@ -400,6 +406,36 @@ mod tests {
         assert_eq!(slugify("feat/Login UI"), "feat-login-ui");
         assert_eq!(slugify("--x--"), "x");
         assert_eq!(slugify("v1.2_fix"), "v1.2_fix");
+    }
+
+    #[test]
+    fn gitlinks_keep_non_utf8_paths_distinct() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let g = |args: &[&std::ffi::OsStr]| {
+            let out = Command::new("git")
+                .current_dir(tmp.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let os = |s: &str| std::ffi::OsStr::new(s).to_owned();
+        g(&[&os("init"), &os("-q")]);
+        let sha = "0123456789012345678901234567890123456789";
+        for name in [b"x\xff".as_slice(), b"x\xfe".as_slice()] {
+            let mut info = format!("160000,{sha},").into_bytes();
+            info.extend_from_slice(name);
+            g(&[
+                &os("update-index"),
+                &os("--add"),
+                &os("--cacheinfo"),
+                std::ffi::OsStr::from_bytes(&info),
+            ]);
+        }
+        let links = gitlinks(tmp.path(), false).unwrap();
+        assert_eq!(links.len(), 2);
+        assert_ne!(links[0].0, links[1].0);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //!
 //! Rules are data. `.cmw.toml` rules are checked before these built-ins; first match wins.
 
-use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -68,7 +68,8 @@ impl Rule {
 }
 
 /// Project files that mark a directory as a .NET project; its `bin/` and `obj/` are build output.
-const DOTNET_PROJECT: &[&str] = &["*.csproj", "*.fsproj", "*.vbproj", "*.sln", "*.slnx"];
+/// Solution files are left out: a solution folder's `bin/` is not MSBuild output.
+const DOTNET_PROJECT: &[&str] = &["*.csproj", "*.fsproj", "*.vbproj"];
 
 /// Built-in rules for Node, iOS, Android, Expo/React Native, PHP, Python, Rust, Ruby, Flutter.
 pub fn builtin() -> Vec<Rule> {
@@ -156,7 +157,9 @@ pub fn builtin() -> Vec<Rule> {
             .beside(DOTNET_PROJECT),
         // Hidden intermediate recordings (e.g. Godot `--write-movie` output before ffmpeg encodes
         // it). Finished videos are not hidden `-tmp` files and stay in backups.
-        Rule::new("**/.*-tmp.{avi,mov,mp4,mkv,webm}", Skip, "media", F).reclaimable(),
+        // Not reclaimable: clean-artifacts only sees top-level ignored entries, and these usually
+        // sit inside an ignored output folder.
+        Rule::new("**/.*-tmp.{avi,mov,mp4,mkv,webm}", Skip, "media", F),
         Rule::new("**/dist", Skip, "build", D),
         Rule::new("**/.DS_Store", Skip, "build", F),
         Rule::new("**/*.log", Skip, "build", F),
@@ -172,8 +175,15 @@ impl RuleSet {
     /// `user` rules (from .cmw.toml) take precedence over built-ins.
     pub fn new(user: Vec<Rule>) -> Result<Self, String> {
         let mut rules = Vec::new();
-        for r in user.into_iter().chain(builtin()) {
-            let m = Glob::new(&r.pattern)
+        let user = user.into_iter().map(|r| (r, false));
+        // Built-ins: `*` stays within one path component (`**` still spans folders), so
+        // `**/.*-tmp.mp4` cannot reach `.captures/approved-tmp.mp4`. User globs keep the
+        // historical semantics.
+        let builtin = builtin().into_iter().map(|r| (r, true));
+        for (r, literal_separator) in user.chain(builtin) {
+            let m = GlobBuilder::new(&r.pattern)
+                .literal_separator(literal_separator)
+                .build()
                 .map_err(|e| format!("invalid rule pattern '{}': {e}", r.pattern))?
                 .compile_matcher();
             let beside = if r.beside.is_empty() {
@@ -389,6 +399,9 @@ mod tests {
         assert_eq!(s(&rs, "e2e-out/demo/.movie-tmp.avi"), Some(Strategy::Skip));
         assert_eq!(s(&rs, "e2e-out/demo/showcase.mp4"), None);
         assert_eq!(s(&rs, "e2e-out/demo/01-shot.png"), None);
+        // A visible recording inside a hidden folder is not a temporary file.
+        assert_eq!(s(&rs, ".captures/approved-tmp.mp4"), None);
+        assert_eq!(s(&rs, "a/.cache/b/final-tmp.mp4"), None);
     }
 
     #[test]
@@ -398,11 +411,14 @@ mod tests {
         std::fs::create_dir_all(root.join("game/bin")).unwrap();
         std::fs::create_dir_all(root.join("scripts/bin")).unwrap();
         std::fs::write(root.join("game/Game.csproj"), "<Project />").unwrap();
+        std::fs::create_dir_all(root.join("sln/bin")).unwrap();
+        std::fs::write(root.join("sln/All.sln"), "").unwrap();
         let rs = RuleSet::builtin_only();
         let at = |p: &str| rs.classify_at(root, p, true).map(|r| r.ecosystem.as_str());
         assert_eq!(at("game/bin/"), Some("dotnet"));
         assert_eq!(at("game/obj/"), Some("dotnet"));
         assert_eq!(at("scripts/bin/"), None);
+        assert_eq!(at("sln/bin/"), None);
         // Without a checkout to look in, the rule never matches.
         assert_eq!(s(&rs, "game/bin/"), None);
     }

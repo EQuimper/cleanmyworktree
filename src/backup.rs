@@ -372,11 +372,22 @@ fn preflight(wt: &Path) -> Result<()> {
         if git::gitlink_populated(wt, rel)? {
             return Err(CmwError::refused(
                 format!(
-                    "{p} has a submodule or nested repository at {rel}; a backup cannot capture it"
+                    "{p} has a submodule or nested repository at {}; a backup cannot capture it",
+                    String::from_utf8_lossy(rel)
                 ),
                 hint,
             ));
         }
+    }
+    // A deinitialized submodule keeps its repository (and unpushed commits) in the git dir,
+    // which the removal deletes.
+    if git::has_submodule_repos(wt)? {
+        return Err(CmwError::refused(
+            format!(
+                "{p} keeps submodule repositories in its git dir; a backup cannot capture them"
+            ),
+            hint,
+        ));
     }
     Ok(())
 }
